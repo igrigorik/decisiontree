@@ -1,363 +1,344 @@
-# The MIT License
-#
-### Copyright (c) 2007 Ilya Grigorik <ilya AT igvita DOT com>
-### Modifed at 2007 by José Ignacio Fernández <joseignacio.fernandez AT gmail DOT com>
+# frozen_string_literal: true
+
+require_relative "version"
+require_relative "errors"
+require_relative "node"
+require_relative "impurity"
+require_relative "schema"
+require_relative "dot_printer"
+require_relative "rule"
+require_relative "ruleset"
+require_relative "bagging"
 
 module DecisionTree
-  Node = Struct.new(:attribute, :threshold, :gain)
-
-  using ArrayClassification
-
+  private_constant :Internal, :Schema, :Splitter, :DotPrinter
+  # Iterative decision tree classifier supporting discrete, continuous, and mixed
+  # feature schemas with Information Gain (`:entropy`, ID3 default), Gain Ratio
+  # (`:gain_ratio`, C4.5), and Gini impurity (`:gini`, CART).
+  #
+  # Key design invariants:
+  # - `options = {}` is a 5th positional Hash (never Ruby kwargs) so the v0.5.0
+  #   braceless 4th-arg Hash `ID3Tree.new(labels, data, default, a: :discrete, b: :continuous)`
+  #   binds cleanly on Ruby 3+.
+  # - Every training row preserves unit sample weight (fixing v0.5.0's pre-deduplication
+  #   bias); termination is guaranteed by admitting only splits with `>= 2` children
+  #   satisfying `min_samples_leaf`.
+  # - Fitting, prediction, rule extraction, and DOT export are fully iterative
+  #   (`depth = O(N)` never overflows the call stack).
   class ID3Tree
-    def initialize(attributes, data, default, type)
-      @used = {}
-      @tree = {}
-      @type = type
+    UNSET = Object.new.freeze
+    private_constant :UNSET
+
+    BuildTask = Struct.new(:rows, :discrete_mask, :depth, :target, :slot)
+    private_constant :BuildTask
+
+    attr_reader :attributes, :data, :default, :tree, :criterion, :max_depth, :min_samples_leaf
+
+    def initialize(attributes, data = [], default = nil, type = :discrete, options = {})
+      parsed = Schema.parse_options!(options)
+      Schema.check_rows!(data)
+
+      @schema = Schema.new(attributes, type)
+      @attributes = @schema.attributes
+      @num_attrs = @attributes.length
       @data = data
-      @attributes = attributes
       @default = default
+      @type = type
+      @criterion = parsed[:criterion]
+      @max_depth = parsed[:max_depth]
+      @min_samples_leaf = parsed[:min_samples_leaf]
+      @imported_from_legacy = false
+      @root = nil
+      @tree = {}
     end
 
-    def train(data = @data, attributes = @attributes, default = @default)
-      attributes = attributes.map(&:to_s)
-      initialize(attributes, data, default, @type)
-
-      # Remove samples with same attributes leaving most common classification
-      data2 = data.inject({}) do |hash, d|
-        hash[d.slice(0..-2)] ||= Hash.new(0)
-        hash[d.slice(0..-2)][d.last] += 1
-        hash
-      end
-
-      data2 = data2.map do |key, val|
-        key + [val.sort_by { |_, v| v }.last.first]
-      end
-
-      @tree = id3_train(data2, attributes, default)
+    def trained?
+      !@root.nil? || (defined?(@tree) && !@tree.nil? && @tree != {})
     end
 
-    def type(attribute)
-      @type.is_a?(Hash) ? @type[attribute.to_sym] : @type
+    # Fits atomically and exports a v0.5.0 `{ DecisionTree::Node => { branch => ... } }`
+    # snapshot Hash (or scalar leaf prediction for single-node trees).
+    def train(data = @data, attributes = nil, default = @default)
+      raw_attrs = attributes || @schema&.raw_attributes || @attributes
+      Schema.check_rows!(data)
+
+      new_schema = Schema.new(raw_attrs, @type, data: data)
+      new_root = if data.empty?
+        Internal::Leaf.new(default, {}, 0)
+      else
+        columns, encoded_labels, label_table = new_schema.compile(data)
+        build_internal_tree(columns, encoded_labels, label_table, new_schema)
+      end
+      new_tree = export_legacy_tree(new_root)
+
+      @schema = new_schema
+      @attributes = new_schema.attributes
+      @num_attrs = @attributes.length
+      @data = data
+      @default = default
+      @imported_from_legacy = false
+      @root = new_root
+      @tree = new_tree
     end
 
-    def fitness_for(attribute)
-      case type(attribute)
-      when :discrete
-        proc { |*args| id3_discrete(*args) }
-      when :continuous
-        proc { |*args| id3_continuous(*args) }
-      end
-    end
-
-    def id3_train(data, attributes, default, _used={})
-      return default if data.empty?
-
-      # return classification if all examples have the same classification
-      return data.first.last if data.classification.uniq.size == 1
-
-      # Choose best attribute:
-      # 1. enumerate all attributes
-      # 2. Pick best attribute
-      # 3. If attributes all score the same, then pick a random one to avoid infinite recursion.
-      performance = attributes.collect { |attribute| fitness_for(attribute).call(data, attributes, attribute) }
-      max = performance.max { |a,b| a[0] <=> b[0] }
-      min = performance.min { |a,b| a[0] <=> b[0] }
-      max = performance.sample if max[0] == min[0]
-      best = Node.new(attributes[performance.index(max)], max[1], max[0])
-      best.threshold = nil if @type == :discrete
-      @used.has_key?(best.attribute) ? @used[best.attribute] += [best.threshold] : @used[best.attribute] = [best.threshold]
-      tree, l = {best => {}}, ['>=', '<']
-
-      case type(best.attribute)
-      when :continuous
-        partitioned_data = data.partition do |d|
-          d[attributes.index(best.attribute)] >= best.threshold
-        end
-        partitioned_data.each_with_index do |examples, i|
-          tree[best][String.new(l[i])] = id3_train(examples, attributes, (data.classification.mode rescue 0))
-        end
-      when :discrete
-        values = data.collect { |d| d[attributes.index(best.attribute)] }.uniq.sort
-        partitions = values.collect do |val|
-          data.select do |d|
-            d[attributes.index(best.attribute)] == val
-          end
-        end
-        partitions.each_with_index do |examples, i|
-          tree[best][values[i]] = id3_train(examples, attributes - [values[i]], (data.classification.mode rescue 0))
-        end
-      end
-
-      tree
-    end
-
-    # ID3 for binary classification of continuous variables (e.g. healthy / sick based on temperature thresholds)
-    def id3_continuous(data, attributes, attribute)
-      values = data.collect { |d| d[attributes.index(attribute)] }.uniq.sort
-      thresholds = []
-      return [-1, -1] if values.size == 1
-      values.each_index do |i|
-        thresholds.push((values[i] + (values[i + 1].nil? ? values[i] : values[i + 1])).to_f / 2)
-      end
-      thresholds.pop
-      #thresholds -= used[attribute] if used.has_key? attribute
-
-      gain = thresholds.collect do |threshold|
-        sp = data.partition { |d| d[attributes.index(attribute)] >= threshold }
-        pos = (sp[0].size).to_f / data.size
-        neg = (sp[1].size).to_f / data.size
-
-        [data.classification.entropy - pos * sp[0].classification.entropy - neg * sp[1].classification.entropy, threshold]
-      end
-      gain = gain.max { |a, b| a[0] <=> b[0] }
-
-      return [-1, -1] if gain.size == 0
-      gain
-    end
-
-    # ID3 for discrete label cases
-    def id3_discrete(data, attributes, attribute)
-      index = attributes.index(attribute)
-
-      values = data.map { |row| row[index] }.uniq
-      remainder = values.sort.inject(0, :+) do |val|
-        classification = data.each_with_object([]) do |row, result|
-          result << row.last if row[index] == val
-        end
-
-        ((classification.size.to_f / data.size) * classification.entropy)
-      end
-
-      [data.classification.entropy - remainder, index]
+    def type(attribute = nil)
+      attribute.nil? ? @type : current_schema.type_for(attribute)
     end
 
     def predict(test)
-      descend(@tree, test)
+      leaf = descend_to_leaf(test)
+      leaf ? leaf.prediction : @default
     end
 
-    def graph(filename, file_type = 'png')
-      require 'graphr'
-      dgp = DotGraphPrinter.new(build_tree)
-      dgp.size = ''
-      dgp.node_labeler = proc { |n| n.split("\n").first }
-      dgp.write_to_file("#{filename}.#{file_type}", file_type)
-    rescue LoadError
-      STDERR.puts "Error: Cannot generate graph."
-      STDERR.puts "       The 'graphr' gem doesn't seem to be installed."
-      STDERR.puts "       Run 'gem install graphr' or add it to your Gemfile."
+    def predict_proba(test)
+      leaf = descend_to_leaf(test)
+      leaf ? leaf.probabilities : { @default => 1.0 }
+    end
+
+    def to_dot
+      ensure_root! if @root.nil?
+      DotPrinter.to_dot(@root, @default)
+    end
+
+    def graph(filename, file_type = "png", dot_cmd: "dot")
+      ensure_root! if @root.nil?
+      DotPrinter.graph(@root, @default, filename, file_type, dot_cmd: dot_cmd)
+    end
+
+    def build_rules(custom_tree = UNSET)
+      if custom_tree.equal?(UNSET)
+        ensure_root! if @root.nil?
+        return [] if @root.nil?
+
+        rules = extract_rules(@root)
+        if @imported_from_legacy && defined?(@data) && @data.is_a?(Array) && !@data.empty?
+          rules.each { |r| r.accuracy(@data) }
+        end
+        return rules
+      end
+
+      return [] if custom_tree == {}
+
+      extract_rules(import_legacy_tree(custom_tree))
     end
 
     def ruleset
-      rs = Ruleset.new(@attributes, @data, @default, @type)
-      rs.rules = build_rules
+      ensure_root! if @root.nil?
+      backing_data = defined?(@data) && @data.is_a?(Array) ? @data : []
+      rs = Ruleset.new(
+        @attributes,
+        backing_data,
+        @default,
+        current_schema.effective_type_spec,
+        criterion: @criterion,
+        max_depth: @max_depth,
+        min_samples_leaf: @min_samples_leaf
+      )
+      rules = @root.nil? || (@root.leaf? && @root.total_count == 0) ? [] : build_rules
+      rs.rules = rules.sort_by.with_index { |r, idx| [-(r.accuracy || 0.5), idx] }
       rs
     end
+    alias rule_set ruleset
 
-    def build_rules(tree = @tree)
-      attr = tree.to_a.first
-      cases = attr[1].to_a
-      rules = []
-      cases.each do |c, child|
-        if child.is_a?(Hash)
-          build_rules(child).each do |r|
-            r2 = r.clone
-            r2.premises.unshift([attr.first, c])
-            rules << r2
-          end
-        else
-          rules << Rule.new(@attributes, [[attr.first, c]], child)
-        end
-      end
-      rules
+    def inspect
+      "#<#{self.class} attributes=#{@attributes.inspect} criterion=#{@criterion.inspect} trained=#{trained?}>"
     end
 
     private
 
-    def descend(tree, test)
-      attr = tree.to_a.first
-      return @default unless attr
-      if type(attr.first.attribute) == :continuous
-        return attr[1]['>='] if !attr[1]['>='].is_a?(Hash) && test[@attributes.index(attr.first.attribute)] >= attr.first.threshold
-        return attr[1]['<'] if !attr[1]['<'].is_a?(Hash) && test[@attributes.index(attr.first.attribute)] < attr.first.threshold
-        return descend(attr[1]['>='], test) if test[@attributes.index(attr.first.attribute)] >= attr.first.threshold
-        return descend(attr[1]['<'], test) if test[@attributes.index(attr.first.attribute)] < attr.first.threshold
-      else
-        return attr[1][test[@attributes.index(attr[0].attribute)]] if !attr[1][test[@attributes.index(attr[0].attribute)]].is_a?(Hash)
-        return descend(attr[1][test[@attributes.index(attr[0].attribute)]], test)
+    def current_schema
+      @schema ||= begin
+        @attributes = @attributes.map(&:to_s) if @attributes && !@attributes.all?(String)
+        @num_attrs = @attributes&.length || 0
+        @criterion ||= :entropy
+        @min_samples_leaf ||= 1
+        Schema.new(@attributes, @type, data: defined?(@data) ? @data : nil)
       end
     end
 
-    def build_tree(tree = @tree)
-      return [] unless tree.is_a?(Hash)
-      return [['Always', @default]] if tree.empty?
+    def build_internal_tree(columns, encoded_labels, label_table, schema)
+      num_classes = label_table.length
+      splitter = Splitter.new(
+        columns: columns,
+        labels: encoded_labels,
+        num_classes: num_classes,
+        schema: schema,
+        criterion: @criterion,
+        min_samples_leaf: @min_samples_leaf
+      )
 
-      attr = tree.to_a.first
+      holder = {}
+      stack = [BuildTask.new((0...encoded_labels.length).to_a, schema.discrete_mask, 0, holder, :root)]
 
-      links = attr[1].keys.collect do |key|
-        parent_text = "#{attr[0].attribute}\n(#{attr[0].object_id})"
-        if attr[1][key].is_a?(Hash)
-          child = attr[1][key].to_a.first[0]
-          child_text = "#{child.attribute}\n(#{child.object_id})"
-        else
-          child = attr[1][key]
-          child_text = "#{child}\n(#{child.to_s.clone.object_id})"
+      until stack.empty?
+        task = stack.pop
+        rows = task.rows
+        total = rows.length
+
+        counts = Array.new(num_classes, 0)
+        rows.each { |rid| counts[encoded_labels[rid]] += 1 }
+
+        present_classes = counts.count(&:positive?)
+        majority = label_table[counts.index(counts.max)]
+
+        if present_classes <= 1 || (@max_depth && task.depth >= @max_depth) || total < 2 * @min_samples_leaf
+          task.target[task.slot] = make_leaf(majority, counts, label_table, total)
+          next
         end
 
-        if type(attr[0].attribute) == :continuous
-          label_text = "#{key} #{attr[0].threshold}"
-        else
-          label_text = key
+        best = splitter.best_split(rows, counts, task.discrete_mask)
+        unless best
+          task.target[task.slot] = make_leaf(majority, counts, label_table, total)
+          next
         end
 
-        [parent_text, child_text, label_text]
-      end
-      attr[1].keys.each { |key| links += build_tree(attr[1][key]) }
+        col = best.col_index
+        col_data = columns[col]
+        attr_name = schema.attributes[col]
 
-      links
-    end
-  end
-
-  class Rule
-    attr_accessor :premises
-    attr_accessor :conclusion
-    attr_accessor :attributes
-
-    def initialize(attributes, premises = [], conclusion = nil)
-      @attributes = attributes
-      @premises = premises
-      @conclusion = conclusion
-    end
-
-    def to_s
-      str = ''
-      @premises.each do |p|
-        if p.first.threshold
-          str += "#{p.first.attribute} #{p.last} #{p.first.threshold}"
+        if best.continuous
+          gte_rows, lt_rows = rows.partition { |rid| col_data[rid] >= best.threshold }
+          split = Internal::ContinuousSplit.new(col, attr_name, best.threshold, best.gain)
+          task.target[task.slot] = split
+          stack << BuildTask.new(lt_rows, task.discrete_mask, task.depth + 1, split, "<")
+          stack << BuildTask.new(gte_rows, task.discrete_mask, task.depth + 1, split, ">=")
         else
-          str += "#{p.first.attribute} = #{p.last}"
-        end
-        str += "\n"
-      end
-      str += "=> #{@conclusion} (#{accuracy})"
-    end
-
-    def predict(test)
-      verifies = true
-      @premises.each do |p|
-        if p.first.threshold # Continuous
-          if !(p.last == '>=' && test[@attributes.index(p.first.attribute)] >= p.first.threshold) && !(p.last == '<' && test[@attributes.index(p.first.attribute)] < p.first.threshold)
-            verifies = false
-            break
-          end
-        else # Discrete
-          if test[@attributes.index(p.first.attribute)] != p.last
-            verifies = false
-            break
+          buckets = rows.group_by { |rid| col_data[rid] }
+          child_mask = task.discrete_mask.dup.tap { |m| m[col] = false }
+          split = Internal::DiscreteSplit.new(col, attr_name, best.gain, buckets.transform_values { nil })
+          task.target[task.slot] = split
+          buckets.reverse_each do |branch_val, child_rows|
+            stack << BuildTask.new(child_rows, child_mask, task.depth + 1, split, branch_val)
           end
         end
       end
-      return @conclusion if verifies
-      nil
+
+      holder[:root]
     end
 
-    def get_accuracy(data)
-      correct = 0
-      total = 0
-      data.each do |d|
-        prediction = predict(d)
-        correct += 1 if d.last == prediction
-        total += 1 unless prediction.nil?
+    def make_leaf(majority, counts, label_table, total)
+      class_counts = counts.each_with_index.each_with_object({}) do |(c, k), acc|
+        acc[label_table[k]] = c if c > 0
       end
-      (correct.to_f + 1) / (total.to_f + 2)
+      Internal::Leaf.new(majority, class_counts, total)
     end
 
-    def accuracy(data = nil)
-      data.nil? ? @accuracy : @accuracy = get_accuracy(data)
-    end
-  end
+    def export_legacy_tree(root)
+      return {} unless root
+      return root.prediction if root.leaf?
 
-  class Ruleset
-    attr_accessor :rules
+      holder = {}
+      stack = [[root, holder, :root]]
 
-    def initialize(attributes, data, default, type)
-      @attributes = attributes
-      @default = default
-      @type = type
-      mixed_data = data.sort_by { rand }
-      cut = (mixed_data.size.to_f * 0.67).to_i
-      @train_data = mixed_data.slice(0..cut - 1)
-      @prune_data = mixed_data.slice(cut..-1)
-    end
-
-    def train(train_data = @train_data, attributes = @attributes, default = @default)
-      dec_tree = DecisionTree::ID3Tree.new(attributes, train_data, default, @type)
-      dec_tree.train
-      @rules = dec_tree.build_rules
-      @rules.each { |r| r.accuracy(train_data) } # Calculate accuracy
-      prune
-    end
-
-    def prune(data = @prune_data)
-      @rules.each do |r|
-        (1..r.premises.size).each do
-          acc1 = r.accuracy(data)
-          p = r.premises.pop
-          if acc1 > r.get_accuracy(data)
-            r.premises.push(p)
-            break
-          end
+      until stack.empty?
+        node, target, key = stack.pop
+        if node.leaf?
+          target[key] = node.prediction
+        else
+          branches = {}
+          target[key] = { node.to_public_node => branches }
+          node.each_branch_reverse { |label, child| stack << [child, branches, label] }
         end
       end
-      @rules = @rules.sort_by { |r| -r.accuracy(data) }
+
+      holder[:root]
     end
 
-    def to_s
-      str = ''
-      @rules.each { |rule| str += "#{rule}\n\n" }
-      str
+    def ensure_root!
+      current_schema
+      return if @root || !defined?(@tree) || @tree.nil? || @tree == {}
+
+      @imported_from_legacy = true
+      @root = import_legacy_tree(@tree)
     end
 
-    def predict(test)
-      @rules.each do |r|
-        prediction = r.predict(test)
-        return prediction, r.accuracy unless prediction.nil?
-      end
-      [@default, 0.0]
-    end
-  end
-
-  class Bagging
-    attr_accessor :classifiers
-
-    def initialize(attributes, data, default, type)
-      @classifiers = []
-      @type = type
-      @data = data
-      @attributes = attributes
-      @default = default
-    end
-
-    def train(data = @data, attributes = @attributes, default = @default)
-      @classifiers = 10.times.map do |i|
-        Ruleset.new(attributes, data, default, @type)
+    def import_legacy_tree(legacy_tree)
+      schema = current_schema
+      return nil if legacy_tree == {}
+      unless legacy_tree.is_a?(Hash) && legacy_tree.size == 1 && legacy_tree.keys.first.is_a?(Node)
+        return Internal::Leaf.new(legacy_tree, { legacy_tree => 1 }, 1)
       end
 
-      @classifiers.each_with_index do |classifier, index|
-        puts "Processing classifier ##{index + 1}"
-        classifier.train(data, attributes, default)
+      holder = {}
+      stack = [[legacy_tree, holder, :root]]
+
+      until stack.empty?
+        sub, target, slot = stack.pop
+        unless sub.is_a?(Hash) && sub.size == 1 && sub.keys.first.is_a?(Node)
+          target[slot] = Internal::Leaf.new(sub, { sub => 1 }, 1)
+          next
+        end
+
+        pub_node, branches = sub.first
+        raise InvalidDataError, "Malformed branches for legacy Node #{pub_node.inspect}" unless branches.is_a?(Hash)
+
+        attr_str = pub_node.attribute.to_s
+        col_idx = schema.index_of(attr_str)
+        raise InvalidDataError, "Unknown attribute #{attr_str.inspect} in legacy tree" unless col_idx
+
+        if schema.continuous?(col_idx)
+          Schema.check_continuous!(pub_node.threshold, attr_str)
+          unless branches.key?(">=") && branches.key?("<")
+            raise InvalidDataError, "Legacy continuous node '#{attr_str}' missing '>=' or '<' branch"
+          end
+          split = Internal::ContinuousSplit.new(col_idx, attr_str, pub_node.threshold, pub_node.gain)
+          target[slot] = split
+          stack << [branches["<"], split, "<"]
+          stack << [branches[">="], split, ">="]
+        else
+          split = Internal::DiscreteSplit.new(col_idx, attr_str, pub_node.gain, branches.transform_values { nil })
+          target[slot] = split
+          branches.reverse_each { |b_val, b_child| stack << [b_child, split, b_val] }
+        end
+      end
+
+      holder[:root]
+    end
+
+    # YJIT-optimized descent:
+    # - `is_a?` on leaf classes compiles to YJIT's inline `gen_is_a` pointer check
+    #   (whereas `case when Class` emits `Module#===` sends + constant lookups).
+    # - Inline fast-path type checks keep `Schema` validation calls strictly on
+    #   cold error/Rational paths, avoiding per-hop ISEQ frames and `curr.attribute` loads.
+    def descend_to_leaf(test)
+      ensure_root! if @root.nil?
+      Schema.check_test_row!(test, @num_attrs) unless test.is_a?(Array) && test.length >= @num_attrs
+      curr = @root
+
+      while curr
+        if curr.is_a?(Internal::ContinuousSplit)
+          val = test[curr.col_index]
+          unless (val.is_a?(Float) && val.finite?) || val.is_a?(Integer)
+            Schema.check_continuous!(val, curr.attribute)
+          end
+          curr = val >= curr.threshold ? curr.gte_child : curr.lt_child
+        elsif curr.is_a?(Internal::Leaf)
+          return curr
+        else
+          curr = curr.children[test[curr.col_index]]
+        end
       end
     end
 
-    def predict(test)
-      predictions = Hash.new(0)
-      @classifiers.each do |c|
-        p, accuracy = c.predict(test)
-        predictions[p] += accuracy unless p.nil?
+    def extract_rules(root)
+      return [] unless root
+
+      rules = []
+      stack = [[root, []]]
+
+      until stack.empty?
+        node, path = stack.pop
+        if node.leaf?
+          rule = Rule.new(@attributes, path, node.prediction)
+          rule.accuracy = node.laplace_accuracy if node.total_count > 0
+          rules << rule
+        else
+          pub = node.to_public_node
+          node.each_branch_reverse { |branch, child| stack << [child, [*path, [pub, branch]]] }
+        end
       end
-      return @default, 0.0 if predictions.empty?
-      winner = predictions.sort_by { |_k, v| -v }.first
-      [winner[0], winner[1].to_f / @classifiers.size.to_f]
+
+      rules
     end
   end
 end
-
