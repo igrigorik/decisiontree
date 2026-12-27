@@ -1,26 +1,24 @@
-#!/usr/bin/ruby
+#!/usr/bin/env ruby
+# frozen_string_literal: true
 
-require 'rubygems'
-require 'decisiontree'
+require "decisiontree"
 
-attributes = ['Temperature']
+attributes = ["Temperature"]
 training = [
-  [36.6, 'healthy'],
-  [37, 'sick'],
-  [38, 'sick'],
-  [36.7, 'healthy'],
-  [40, 'sick'],
-  [50, 'really sick']
+  [36.6, "healthy"],
+  [37,   "sick"],
+  [38,   "sick"],
+  [36.7, "healthy"],
+  [40,   "sick"],
+  [50,   "really sick"]
 ]
 
-# Instantiate the tree, and train it based on the data (set default to '1')
-dec_tree = DecisionTree::ID3Tree.new(attributes, training, 'sick', :continuous)
+dec_tree = DecisionTree::ID3Tree.new(attributes, training, "sick", :continuous)
 dec_tree.train
 
-test = [37, 'sick']
-
+test = [37, "sick"]
 decision = dec_tree.predict(test)
 puts "Predicted: #{decision} ... True decision: #{test.last}"
 
-# Graph the tree, save to 'tree.png'
-dec_tree.graph('tree')
+# Save Graphviz DOT representation (or pass 'png' if Graphviz `dot` is installed)
+dec_tree.graph("tree", "dot")

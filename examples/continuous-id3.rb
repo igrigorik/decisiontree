@@ -1,55 +1,28 @@
-require 'rubygems'
-require 'decisiontree'
-include DecisionTree
+# frozen_string_literal: true
 
-# ---Continuous---
+require "decisiontree"
 
-# Read in the training data
-training = []
-attributes = nil
+data_dir = File.expand_path("data", __dir__)
 
-File.open('data/continuous-training.txt', 'r').each_line do |line|
-  data = line.strip.chomp('.').split(',')
-  attributes ||= data
-  training_data = data.collect do |v|
-    case v
-    when 'healthy'
-      1
-    when 'colic'
-      0
-    else
-      v.to_f
-    end
-  end
-  training.push(training_data)
+# Read training data: line 1 lists the 16 continuous feature names; subsequent lines
+# contain the 16 numeric measurements followed by the target diagnosis ('healthy' or 'colic').
+lines = File.readlines(File.join(data_dir, "continuous-training.txt"), chomp: true)
+attributes = lines.shift.strip.chomp(".").split(",")
+
+training = lines.map do |line|
+  cols = line.strip.chomp(".").split(",")
+  cols[0..-2].map(&:to_f) + [cols.last == "healthy" ? 1 : 0]
 end
 
-# Remove the attribute row from the training data
-training.shift
-
-# Instantiate the tree, and train it based on the data (set default to '1')
-dec_tree = ID3Tree.new(attributes, training, 1, :continuous)
+dec_tree = DecisionTree::ID3Tree.new(attributes, training, 1, :continuous)
 dec_tree.train
 
-# ---Test the tree---
-
-# Read in the test cases
-# Note: omit the attribute line (first line), we know the labels from the training data
-test = []
-File.open('data/continuous-test.txt', 'r').each_line do |line|
-  data = line.strip.chomp('.').split(',')
-  test_data = data.collect do |v|
-    if v == 'healthy' || v == 'colic'
-      v == 'healthy' ? 1 : 0
-    else
-      v.to_f
-    end
-  end
-  test.push(test_data)
+test_rows = File.readlines(File.join(data_dir, "continuous-test.txt"), chomp: true).map do |line|
+  cols = line.strip.chomp(".").split(",")
+  cols[0..-2].map(&:to_f) + [cols.last == "healthy" ? 1 : 0]
 end
 
-# Let the tree predict the output and compare it to the true specified value
-test.each do |t|
-  predict = dec_tree.predict(t)
-  puts "Predict: #{predict} ... True: #{t.last}"
+test_rows.each do |row|
+  prediction = dec_tree.predict(row)
+  puts "Predict: #{prediction} ... True: #{row.last}"
 end

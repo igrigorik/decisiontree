@@ -1,60 +1,28 @@
-require 'rubygems'
-require 'decisiontree'
+# frozen_string_literal: true
 
-# ---Discrete---
+require "decisiontree"
 
-# Read in the training data
-training = []
-attributes = nil
+data_dir = File.expand_path("data", __dir__)
 
-File.open('data/discrete-training.txt', 'r').each_line do |line|
-  data = line.strip.split(',')
-  attributes ||= data
-  training_data = data.collect do |v|
-    case v
-    when 'will buy'
-      1
-    when "won't buy"
-      0
-    else
-      v
-    end
-  end
-  training.push(training_data)
+# Read training data: line 1 lists the 4 discrete feature names; subsequent lines
+# contain the 4 categorical values followed by the target label ("will buy" / "won't buy").
+lines = File.readlines(File.join(data_dir, "discrete-training.txt"), chomp: true)
+attributes = lines.shift.strip.split(",")
+
+training = lines.map do |line|
+  cols = line.strip.split(",")
+  cols[0..-2] + [cols.last == "will buy" ? 1 : 0]
 end
 
-# Remove the attribute row from the training data
-training.shift
-
-# Instantiate the tree, and train it based on the data (set default to '1')
 dec_tree = DecisionTree::ID3Tree.new(attributes, training, 1, :discrete)
 dec_tree.train
 
-# ---Test the tree---
-
-# Read in the test cases
-# Note: omit the attribute line (first line), we know the labels from the training data
-test = []
-File.open('data/discrete-test.txt', 'r').each_line do |line|
-  data = line.strip.split(',')
-  test_data = data.collect do |v|
-    case v
-    when 'will buy'
-      1
-    when "won't buy"
-      0
-    else
-      v
-    end
-  end
-  test.push(test_data)
+test_rows = File.readlines(File.join(data_dir, "discrete-test.txt"), chomp: true).map do |line|
+  cols = line.strip.split(",")
+  cols[0..-2] + [cols.last == "will buy" ? 1 : 0]
 end
 
-# Let the tree predict the output and compare it to the true specified value
-test.each do |t|
-  predict = dec_tree.predict(t)
-  puts "Predict: #{predict} ... True: #{t.last}"
+test_rows.each do |row|
+  prediction = dec_tree.predict(row)
+  puts "Predict: #{prediction} ... True: #{row.last}"
 end
-
-# Graph the tree, save to 'discrete.png'
-dec_tree.graph('discrete')
